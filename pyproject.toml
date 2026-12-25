@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "google-flow-studio"
+version = "0.1.0"
+description = "Reusable local media workflow studio powered by Google Flow & Flow Music (Image, Video, Audio, FFmpeg assembly) with HTTP API & MCP Server."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "11234201" },
+]
+keywords = [
+    "google-flow",
+    "google-flow-music",
+    "veo",
+    "imagen",
+    "lyria",
+    "ffmpeg",
+    "mcp",
+    "fastapi",
+    "video-generation",
+    "workflow",
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "mcp>=2.0.0",
+    "playwright>=1.49.0",
+    "edge-tts>=6.1.12",
+    "imageio-ffmpeg>=0.6.0",
+    "httpx>=0.27.0",
+    "gflow-cli>=0.120.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/11234201/google-flow-studio"
+Repository = "https://github.com/11234201/google-flow-studio"
+Issues = "https://github.com/11234201/google-flow-studio/issues"
+
+[project.scripts]
+flow-studio = "google_flow_studio.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/google_flow_studio"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

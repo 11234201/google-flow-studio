@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Local runtime & secrets
+.env
+.env.*
+!.env.example
+.runtime/
+.cache/
+chrome-profile/
+sessions/
+session.json
+cookies.json
+
+# Generated media & workspace outputs
+outputs/
+work/
+tmp/
+*.mp4
+*.mov
+*.mp3
+*.wav
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,52 @@
+# Google Flow Studio 全流程声明示例（短片 / 漫剧 / 宣传片通用）
+project:
+  id: "demo-cyberpunk-cat"
+  title: "雨夜霓虹侦探猫"
+  aspect_ratio: "16:9"
+  resolution: "1080p"
+  output_dir: "./outputs/demo-cyberpunk-cat"
+
+style:
+  name: "cyberpunk-anime"
+  prompt_prefix: "Cinematic Japanese anime film still, rain-soaked neon Tokyo night, moody teal and magenta lighting, 35mm film grain"
+  negative_hints: "blurry, watermark, lowres"
+
+characters:
+  - id: "kuro"
+    display_name: "黑猫侦探 Kuro"
+    # 可填已有参考图路径，留空则由 Flow 自动生成定妆图并注册到角色库
+    reference_image: null
+    description: "A sleek black cat wearing a weathered khaki trench coat and a tiny detective hat, sharp amber eyes"
+
+audio:
+  bgm:
+    provider: "flow_music"
+    prompt: "Atmospheric lo-fi cyberpunk synthwave instrumental, rainy night mood, slow tempo 85 BPM, vinyl crackle, no vocals"
+    duration_sec: 30
+    volume_db: -14
+  voiceover:
+    provider: "edge_tts"
+    voice: "zh-CN-YunxiNeural"
+    duck_bgm_db: -20
+
+scenes:
+  - id: "scene_01"
+    characters: ["kuro"]
+    image_prompt: "@kuro standing under a glowing ramen shop awning, watching neon reflections in rain puddles, wide establishing shot"
+    video_prompt: "Slow cinematic camera push-in toward @kuro as rain falls steadily and neon signs flicker in the background"
+    duration_sec: 8
+    narration: "这座城市从不真正入睡，而我的工作，总是在午夜开始。"
+    transition_out: "crossfade:0.5"
+
+  - id: "scene_02"
+    characters: ["kuro"]
+    image_prompt: "Close-up of @kuro examining a glowing blue data chip on a wet alley crate, dramatic rim lighting"
+    video_prompt: "@kuro tilts its head slightly as the blue hologram reflects in its amber eyes, subtle handheld camera drift"
+    duration_sec: 8
+    narration: "线索藏在雨声后面，只有耐心的人才能听见。"
+    transition_out: "fade_black:1.0"
+
+assembly:
+  burn_subtitles: true
+  keep_intermediates: true
+  export_manifest: true
