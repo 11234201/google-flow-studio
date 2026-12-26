@@ -46,6 +46,10 @@ def create_app(service: StudioService | None = None) -> FastAPI:
     async def health() -> dict[str, Any]:
         return await studio.health()
 
+    @app.get("/api/v1/credits")
+    async def get_credits() -> dict[str, Any]:
+        return await studio.get_credits()
+
     @app.post("/api/v1/auth/chrome")
     async def open_chrome_login() -> dict[str, Any]:
         try:

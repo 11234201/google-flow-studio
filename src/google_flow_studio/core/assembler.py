@@ -12,6 +12,7 @@ from google_flow_studio.config import StudioConfig
 
 
 DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+AUDIO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+.*:\s*Audio:")
 
 
 @dataclass
@@ -136,8 +137,8 @@ class FFmpegAssembler:
             )
         return self.config.ffmpeg_executable
 
-    async def probe_duration(self, media_path: Path) -> float:
-        """Reads media duration via `ffmpeg -i` stderr (requires no separate ffprobe)."""
+    async def probe_media(self, media_path: Path) -> tuple[float, bool]:
+        """Reads media duration and audio stream presence via `ffmpeg -i` stderr."""
         ffmpeg = self._require_ffmpeg()
         proc = await asyncio.create_subprocess_exec(
             ffmpeg,
@@ -150,11 +151,17 @@ class FFmpegAssembler:
         )
         _, stderr_b = await proc.communicate()
         stderr = stderr_b.decode("utf-8", errors="replace")
+        has_audio = bool(AUDIO_STREAM_RE.search(stderr))
         m = DURATION_RE.search(stderr)
         if not m:
-            return 0.0
+            return 0.0, has_audio
         hours, mins, secs = int(m.group(1)), int(m.group(2)), float(m.group(3))
-        return hours * 3600 + mins * 60 + secs
+        return hours * 3600 + mins * 60 + secs, has_audio
+
+    async def probe_duration(self, media_path: Path) -> float:
+        """Reads media duration via `ffmpeg -i` stderr (requires no separate ffprobe)."""
+        dur, _ = await self.probe_media(media_path)
+        return dur
 
     def build_command(
         self,
@@ -169,6 +176,9 @@ class FFmpegAssembler:
         transitions: list[str | None] | None = None,
         resolution: tuple[int, int] = (1280, 720),
         fps: int = 30,
+        keep_clip_audio: bool = False,
+        clip_volume_db: float = 0.0,
+        clip_has_audio: list[bool] | None = None,
     ) -> list[str]:
         """Constructs a deterministic FFmpeg filter_complex command."""
         if not video_paths:
@@ -238,11 +248,42 @@ class FFmpegAssembler:
             filters.append(f"[{current_v}]subtitles='{escaped_srt}'[vout]")
             current_v = "vout"
 
-        # Audio mix: BGM + delayed voiceovers + padded sidechain ducking
+        # Audio mix: optional native Veo clip audio + BGM + delayed voiceovers + padded sidechain ducking
         audio_map: str | None = None
+        clip_audio_label: str | None = None
         vo_mix_label: str | None = None
-        audio_fade_d = min(1.0, max(0.1, total_duration * 0.4))
+        audio_fade_d = fade_out_dur if fade_out_dur > 0 else min(1.0, max(0.1, total_duration * 0.4))
         audio_fade_st = max(0.0, total_duration - audio_fade_d)
+
+        has_audio_flags = (
+            list(clip_has_audio)
+            if clip_has_audio is not None and len(clip_has_audio) == len(video_paths)
+            else [True] * len(video_paths)
+        )
+        if keep_clip_audio and any(has_audio_flags):
+            for i in range(len(video_paths)):
+                dur_i = max(0.5, float(clip_durations[i]))
+                if has_audio_flags[i]:
+                    filters.append(
+                        f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"atrim=0:{dur_i:.3f},asetpts=PTS-STARTPTS,volume={clip_volume_db}dB[ca{i}]"
+                    )
+                else:
+                    filters.append(
+                        f"anullsrc=r=48000:cl=stereo,atrim=0:{dur_i:.3f},asetpts=PTS-STARTPTS[ca{i}]"
+                    )
+            current_ca = "ca0"
+            for i in range(1, len(video_paths)):
+                fade_dur = xfades[i - 1]
+                next_ca = f"cax{i}"
+                if fade_dur > 0:
+                    filters.append(
+                        f"[{current_ca}][ca{i}]acrossfade=d={fade_dur:.3f}:c1=qsin:c2=qsin[{next_ca}]"
+                    )
+                else:
+                    filters.append(f"[{current_ca}][ca{i}]concat=n=2:v=0:a=1[{next_ca}]")
+                current_ca = next_ca
+            clip_audio_label = current_ca
 
         if valid_vos:
             vo_labels: list[str] = []
@@ -267,26 +308,40 @@ class FFmpegAssembler:
                 )
             vo_mix_label = "vomix"
 
-        if bgm_index is not None and vo_mix_label is not None:
-            filters.append(f"[{vo_mix_label}]asplit=2[vo_sc][vo_main]")
-            duck_ratio = max(2.0, min(20.0, abs(duck_bgm_db - bgm_volume_db) + 4.0))
+        bed_label: str | None = None
+        if bgm_index is not None and clip_audio_label is not None:
+            filters.append(
+                f"[{bgm_index}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=0:{total_duration:.3f},volume={bgm_volume_db}dB[bgm_raw]"
+            )
+            filters.append(
+                f"[{clip_audio_label}][bgm_raw]amix=inputs=2:duration=first:normalize=0[bed_mix]"
+            )
+            bed_label = "bed_mix"
+        elif bgm_index is not None:
             filters.append(
                 f"[{bgm_index}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
                 f"atrim=0:{total_duration:.3f},volume={bgm_volume_db}dB[bgm_base]"
             )
+            bed_label = "bgm_base"
+        elif clip_audio_label is not None:
+            bed_label = clip_audio_label
+
+        if bed_label is not None and vo_mix_label is not None:
+            filters.append(f"[{vo_mix_label}]asplit=2[vo_sc][vo_main]")
+            ref_vol = bgm_volume_db if bgm_index is not None else clip_volume_db
+            duck_ratio = max(2.0, min(20.0, abs(duck_bgm_db - ref_vol) + 4.0))
             filters.append(
-                f"[bgm_base][vo_sc]sidechaincompress=threshold=0.02:ratio={duck_ratio:.1f}:attack=150:release=600[bgm_ducked]"
+                f"[{bed_label}][vo_sc]sidechaincompress=threshold=0.02:ratio={duck_ratio:.1f}:attack=150:release=600[bed_ducked]"
             )
             filters.append(
-                f"[bgm_ducked][vo_main]amix=inputs=2:duration=first:normalize=0,"
+                f"[bed_ducked][vo_main]amix=inputs=2:duration=first:normalize=0,"
                 f"afade=t=out:st={audio_fade_st:.3f}:d={audio_fade_d:.3f}[aout]"
             )
             audio_map = "[aout]"
-        elif bgm_index is not None:
+        elif bed_label is not None:
             filters.append(
-                f"[{bgm_index}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"atrim=0:{total_duration:.3f},volume={bgm_volume_db}dB,"
-                f"afade=t=out:st={audio_fade_st:.3f}:d={audio_fade_d:.3f}[aout]"
+                f"[{bed_label}]afade=t=out:st={audio_fade_st:.3f}:d={audio_fade_d:.3f}[aout]"
             )
             audio_map = "[aout]"
         elif vo_mix_label is not None:
@@ -304,6 +359,8 @@ class FFmpegAssembler:
             [
                 "-c:v",
                 "libx264",
+                "-pix_fmt",
+                "yuv420p",
                 "-preset",
                 "veryfast",
                 "-crf",
@@ -328,6 +385,8 @@ class FFmpegAssembler:
         transitions: list[str | None] | None = None,
         resolution: tuple[int, int] = (1280, 720),
         fps: int = 30,
+        keep_clip_audio: bool = False,
+        clip_volume_db: float = 0.0,
     ) -> dict[str, Any]:
         if not video_paths:
             raise ValueError("video_paths cannot be empty")
@@ -339,9 +398,11 @@ class FFmpegAssembler:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         durations: list[float] = []
+        has_audios: list[bool] = []
         for vp in video_paths:
-            d = await self.probe_duration(vp)
+            d, has_a = await self.probe_media(vp)
             durations.append(d if d > 0 else 4.0)
+            has_audios.append(has_a)
 
         cmd = self.build_command(
             video_paths=video_paths,
@@ -355,6 +416,9 @@ class FFmpegAssembler:
             transitions=transitions,
             resolution=resolution,
             fps=fps,
+            keep_clip_audio=keep_clip_audio,
+            clip_volume_db=clip_volume_db,
+            clip_has_audio=has_audios,
         )
 
         proc = await asyncio.create_subprocess_exec(
@@ -373,6 +437,7 @@ class FFmpegAssembler:
             "output_path": str(output_path),
             "duration_sec": round(final_duration, 3),
             "clip_count": len(video_paths),
+            "has_clip_audio": bool(keep_clip_audio and any(has_audios)),
             "has_bgm": bool(bgm_path and Path(bgm_path).is_file()),
             "has_voiceover": bool(voiceover_clips),
             "has_subtitles": bool(subtitle_path and Path(subtitle_path).is_file()),

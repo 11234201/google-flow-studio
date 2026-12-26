@@ -142,4 +142,14 @@ class StudioConfig:
         env["GFLOW_CLI_DB_PATH"] = str(self.gflow_home_dir / "gflow.db")
         env["TEMP"] = str(self.cache_dir / "tmp")
         env["TMP"] = str(self.cache_dir / "tmp")
+        if not env.get("GFLOW_CLI_BROWSER_PROXY"):
+            proxy = (
+                env.get("HTTPS_PROXY")
+                or env.get("https_proxy")
+                or env.get("HTTP_PROXY")
+                or env.get("http_proxy")
+            )
+            if proxy and "@" not in proxy:
+                env["GFLOW_CLI_BROWSER_PROXY"] = proxy.strip()
+        env.setdefault("GFLOW_CLI_AGENT_CENTRIC_COMPOSER", "1")
         return env

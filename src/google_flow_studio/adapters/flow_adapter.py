@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ AUTH_ERROR_MARKERS = (
 
 def _find_produced_path(parsed: Any) -> Path | None:
     if isinstance(parsed, dict):
-        for key in ("path", "file", "output_path", "out_file", "output"):
+        for key in ("path", "file", "file_path", "output_path", "out_file", "output", "saved", "saved_path", "local_path"):
             val = parsed.get(key)
             if isinstance(val, str) and Path(val).is_file():
                 return Path(val)
@@ -42,6 +43,16 @@ def _find_produced_path(parsed: Any) -> Path | None:
                         return found
     elif isinstance(parsed, str) and Path(parsed).is_file():
         return Path(parsed)
+    return None
+
+
+def _find_with_alt_suffix(output_path: Path, suffixes: tuple[str, ...]) -> Path | None:
+    if output_path.is_file():
+        return output_path
+    for ext in suffixes:
+        candidate = output_path.with_suffix(ext)
+        if candidate.is_file():
+            return candidate
     return None
 
 
@@ -62,6 +73,11 @@ def _extract_json(text: str) -> dict[str, Any] | list[Any] | None:
         except Exception:
             return None
     return None
+
+
+def _sanitize_gflow_prompt(prompt: str) -> str:
+    """Strips local @character handles so gflow-cli does not look up nonexistent Flow catalog entities."""
+    return re.sub(r"(?<!\w)@([\w-]+)", r"\1", prompt)
 
 
 class GFlowAdapter:
@@ -138,6 +154,39 @@ class GFlowAdapter:
             "detail": (stdout or stderr)[:300],
         }
 
+    async def get_credits(self) -> dict[str, Any] | None:
+        """Reads current Google Flow credit balance via `gflow credits list --json` (spends 0 credits)."""
+        installed = bool(self.config.gflow_executable and Path(self.config.gflow_executable).is_file())
+        if not installed:
+            return None
+        args = ["credits", "list", "--json"]
+        if self.profile:
+            args.extend(["--profile", self.profile])
+        try:
+            code, stdout, _ = await self._run_gflow(args, timeout_sec=25)
+        except Exception:
+            return None
+        if code != 0:
+            return None
+        parsed = _extract_json(stdout)
+        if not isinstance(parsed, dict):
+            return None
+        profiles = parsed.get("profiles")
+        active: dict[str, Any] = {}
+        if isinstance(profiles, list):
+            for p in profiles:
+                if isinstance(p, dict) and (p.get("is_default") or not active):
+                    active = p
+        total = active.get("credits") if "credits" in active else parsed.get("total_credits")
+        if not isinstance(total, (int, float)):
+            return None
+        return {
+            "credits": int(total),
+            "profile": active.get("profile") or self.profile,
+            "account": active.get("email"),
+            "profiles": profiles if isinstance(profiles, list) else [],
+        }
+
     async def launch_interactive_login(self, include_music: bool = False) -> dict[str, Any]:
         """Opens Chrome via gflow auth login so the user can sign in interactively."""
         args = ["auth", "login", "--browser", "chrome"]
@@ -167,6 +216,7 @@ class GFlowAdapter:
             ref_path = Path(reference_image)
             if not ref_path.is_file():
                 raise FileNotFoundError(f"Character reference_image not found: {reference_image}")
+            portrait_path = output_dir / f"{character_id}_portrait{ref_path.suffix or '.png'}"
             if ref_path.resolve() != portrait_path:
                 shutil.copy2(ref_path, portrait_path)
         else:
@@ -174,7 +224,7 @@ class GFlowAdapter:
                 f"Character reference sheet portrait, clean neutral lighting, sharp facial details, "
                 f"front and 3/4 view consistency anchor: {description}"
             )
-            await self.generate_image(
+            portrait_path = await self.generate_image(
                 prompt=portrait_prompt,
                 output_path=portrait_path,
                 aspect_ratio="1:1",
@@ -236,16 +286,23 @@ class GFlowAdapter:
             args.extend(["--ref", str(ref_path.resolve())])
         if self.profile:
             args.extend(["--profile", self.profile])
-        args.extend(["--", prompt])
+        args.extend(["--", _sanitize_gflow_prompt(prompt)])
 
         code, stdout, stderr = await self._run_gflow(args, timeout_sec=300)
         if code != 0:
             self._raise_for_gflow_error("image gen", code, stdout, stderr)
 
         if not output_path.is_file():
-            found = _find_produced_path(_extract_json(stdout))
-            if found and found.resolve() != output_path:
-                shutil.copy2(found, output_path)
+            found = _find_with_alt_suffix(output_path, (".jpg", ".jpeg", ".png", ".webp")) or _find_produced_path(
+                _extract_json(stdout)
+            )
+            if found:
+                if found.parent.resolve() == output_path.parent.resolve() and found.stem == output_path.stem:
+                    return found
+                target = output_path.with_suffix(found.suffix) if found.suffix else output_path
+                if found.resolve() != target.resolve():
+                    shutil.copy2(found, target)
+                return target
 
         if not output_path.is_file():
             raise RuntimeError(f"gflow image gen finished without writing {output_path}. stdout={stdout[:300]}")
@@ -288,16 +345,23 @@ class GFlowAdapter:
                 args.extend(["--end-frame", str(end_path.resolve())])
         if self.profile:
             args.extend(["--profile", self.profile])
-        args.extend(["--", prompt])
+        args.extend(["--", _sanitize_gflow_prompt(prompt)])
 
         code, stdout, stderr = await self._run_gflow(args, timeout_sec=600)
         if code != 0:
             self._raise_for_gflow_error("video gen", code, stdout, stderr)
 
         if not output_path.is_file():
-            found = _find_produced_path(_extract_json(stdout))
-            if found and found.resolve() != output_path:
-                shutil.copy2(found, output_path)
+            found = _find_with_alt_suffix(output_path, (".mp4", ".webm", ".mov")) or _find_produced_path(
+                _extract_json(stdout)
+            )
+            if found:
+                if found.parent.resolve() == output_path.parent.resolve() and found.stem == output_path.stem:
+                    return found
+                target = output_path.with_suffix(found.suffix) if found.suffix else output_path
+                if found.resolve() != target.resolve():
+                    shutil.copy2(found, target)
+                return target
 
         if not output_path.is_file():
             raise RuntimeError(f"gflow video gen finished without writing {output_path}. stdout={stdout[:300]}")

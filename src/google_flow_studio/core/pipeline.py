@@ -381,6 +381,8 @@ class PipelineRunner:
             subtitle_path=merged_srt if spec.assembly.burn_subtitles else None,
             transitions=transitions,
             resolution=resolution,
+            keep_clip_audio=spec.assembly.keep_clip_audio,
+            clip_volume_db=spec.assembly.clip_volume_db,
         )
 
         manifest.set_final_video(final_video_path)

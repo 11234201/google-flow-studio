@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("health", help="Check gflow-cli, Chrome CDP, Edge TTS, and FFmpeg readiness.")
+    sub.add_parser("credits", help="Show current Google Flow and Flow Music credit balances (spends 0 credits).")
 
     p_auth = sub.add_parser("auth", help="Manage interactive Chrome login for Flow & Flow Music.")
     p_auth.add_argument(
@@ -104,6 +105,10 @@ async def _run_command(studio: StudioService, args: argparse.Namespace) -> int:
 
     if args.command == "health":
         _print_json(await studio.health())
+        return 0
+
+    if args.command == "credits":
+        _print_json(await studio.get_credits())
         return 0
 
     if args.command == "auth":

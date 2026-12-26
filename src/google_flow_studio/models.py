@@ -83,6 +83,8 @@ class AssemblySpec(BaseModel):
     burn_subtitles: bool = True
     keep_intermediates: bool = True
     export_manifest: bool = True
+    keep_clip_audio: bool = False
+    clip_volume_db: float = 0.0
     output_filename: str = "final.mp4"
 
 
@@ -122,6 +124,20 @@ class ProjectManifest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class UsageReport(BaseModel):
+    elapsed_sec: float
+    credits_before: int | None = None
+    credits_after: int | None = None
+    credits_used: int | None = None
+    music_credits_before: int | None = None
+    music_credits_after: int | None = None
+    music_credits_used: int | None = None
+    profile: str | None = None
+    account: str | None = None
+    generated_count: int = 0
+    cache_hit_count: int = 0
+
+
 class JobRecord(BaseModel):
     job_id: str
     kind: str
@@ -131,6 +147,7 @@ class JobRecord(BaseModel):
     progress: str = "Queued"
     payload: dict[str, Any] = Field(default_factory=dict)
     result: dict[str, Any] | None = None
+    usage: UsageReport | None = None
     error: str | None = None
     action_required: str | None = None
 
@@ -194,3 +211,5 @@ class AssembleRequest(BaseModel):
     duck_bgm_db: float = -20.0
     subtitle_path: str | None = None
     transitions: list[str | None] = Field(default_factory=list)
+    keep_clip_audio: bool = False
+    clip_volume_db: float = 0.0

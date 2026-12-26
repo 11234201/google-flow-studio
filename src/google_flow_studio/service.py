@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from google_flow_studio.config import StudioConfig
 from google_flow_studio.core.assembler import FFmpegAssembler, VoiceoverClip
 from google_flow_studio.core.fs import validate_safe_filename, validate_safe_id
 from google_flow_studio.core.pipeline import PipelineRunner, load_storyboard_file
-from google_flow_studio.core.queue import SerialJobQueue
+from google_flow_studio.core.queue import JobHandler, SerialJobQueue
 from google_flow_studio.core.registry import AssetRegistry
 from google_flow_studio.models import (
     AssembleRequest,
@@ -29,6 +30,7 @@ from google_flow_studio.models import (
     MusicGenerateRequest,
     PipelineRunRequest,
     StyleSpec,
+    UsageReport,
     VideoGenerateRequest,
     VoiceGenerateRequest,
 )
@@ -92,6 +94,156 @@ class StudioService:
             "registered_styles": len(self.registry.list_styles()),
         }
 
+    async def get_credits(self) -> dict[str, Any]:
+        flow_info: dict[str, Any] | None = None
+        flow_getter = getattr(self.flow, "get_credits", None)
+        if callable(flow_getter):
+            res = await flow_getter()
+            if isinstance(res, dict):
+                flow_info = res
+
+        music_info: dict[str, Any] | None = None
+        music_getter = getattr(self.music, "get_credits", None)
+        if callable(music_getter):
+            res = await music_getter()
+            if isinstance(res, dict):
+                music_info = res
+
+        music_payload: dict[str, Any] = (
+            {"status": "ok", **music_info}
+            if music_info is not None
+            else {"status": "unavailable", "credits": None, "account": None}
+        )
+
+        if flow_info is not None:
+            return {"status": "ok", **flow_info, "music": music_payload}
+        return {
+            "status": "ok" if music_info is not None else "unavailable",
+            "credits": None,
+            "profile": None,
+            "account": music_info.get("account") if music_info else None,
+            "music": music_payload,
+        }
+
+    def _with_usage(
+        self,
+        inner: JobHandler,
+        *,
+        track_flow_credits: bool = True,
+        track_music_credits: bool = False,
+    ) -> JobHandler:
+        async def _wrapped(job: JobRecord, progress) -> dict[str, Any]:
+            t0 = time.perf_counter()
+            before_info: dict[str, Any] | None = None
+            if track_flow_credits:
+                getter = getattr(self.flow, "get_credits", None)
+                if callable(getter):
+                    before_info = await getter()
+
+            music_before_info: dict[str, Any] | None = None
+            if track_music_credits:
+                music_getter = getattr(self.music, "get_credits", None)
+                if callable(music_getter):
+                    music_before_info = await music_getter()
+
+            result: dict[str, Any] | None = None
+            completed_ok = False
+            try:
+                result = await inner(job, progress)
+                completed_ok = True
+                return result
+            finally:
+                elapsed = round(time.perf_counter() - t0, 2)
+                gen_count = 0
+                hit_count = 0
+                flow_called = track_flow_credits
+                music_called = track_music_credits
+                if isinstance(result, dict):
+                    if isinstance(result.get("generated"), list):
+                        gen_list = result["generated"]
+                        gen_count = len(gen_list)
+                        hit_count = len(result.get("cache_hits") or [])
+                        flow_called = track_flow_credits and any(
+                            str(k).startswith(("char:", "image:", "video:")) for k in gen_list
+                        )
+                        music_called = track_music_credits and any(
+                            str(k).startswith(("audio:bgm", "music:")) for k in gen_list
+                        )
+                    elif completed_ok:
+                        gen_count = 1
+
+                after_info: dict[str, Any] | None = None
+                if track_flow_credits and before_info is not None:
+                    if not flow_called and completed_ok:
+                        after_info = before_info
+                    else:
+                        getter = getattr(self.flow, "get_credits", None)
+                        if callable(getter):
+                            after_info = await getter()
+
+                music_after_info: dict[str, Any] | None = None
+                if track_music_credits and music_before_info is not None:
+                    if not music_called and completed_ok:
+                        music_after_info = music_before_info
+                    else:
+                        music_getter = getattr(self.music, "get_credits", None)
+                        if callable(music_getter):
+                            music_after_info = await music_getter()
+
+                c_before = before_info.get("credits") if isinstance(before_info, dict) else None
+                c_after = after_info.get("credits") if isinstance(after_info, dict) else None
+                c_used: int | None = None
+                if isinstance(c_before, int) and isinstance(c_after, int):
+                    c_used = max(0, c_before - c_after)
+                elif not track_flow_credits:
+                    c_used = 0
+
+                m_before = (
+                    music_before_info.get("credits")
+                    if isinstance(music_before_info, dict)
+                    else None
+                )
+                m_after = (
+                    music_after_info.get("credits")
+                    if isinstance(music_after_info, dict)
+                    else None
+                )
+                m_used: int | None = None
+                if isinstance(m_before, int) and isinstance(m_after, int):
+                    m_used = max(0, m_before - m_after)
+                elif not track_music_credits:
+                    m_used = 0
+
+                ref_info = after_info or before_info or {}
+                music_ref_info = music_after_info or music_before_info or {}
+                account = (
+                    ref_info.get("account")
+                    if isinstance(ref_info, dict) and ref_info.get("account")
+                    else (
+                        music_ref_info.get("account")
+                        if isinstance(music_ref_info, dict)
+                        else None
+                    )
+                )
+                usage = UsageReport(
+                    elapsed_sec=elapsed,
+                    credits_before=c_before,
+                    credits_after=c_after,
+                    credits_used=c_used,
+                    music_credits_before=m_before,
+                    music_credits_after=m_after,
+                    music_credits_used=m_used,
+                    profile=ref_info.get("profile") if isinstance(ref_info, dict) else None,
+                    account=account,
+                    generated_count=gen_count,
+                    cache_hit_count=hit_count,
+                )
+                job.usage = usage
+                if isinstance(result, dict):
+                    result["usage"] = usage.model_dump()
+
+        return _wrapped
+
     def open_chrome_for_login(self, urls: list[str] | None = None) -> dict[str, Any]:
         return self.session_manager.launch_chrome(urls=urls)
 
@@ -134,9 +286,10 @@ class StudioService:
             saved = self.registry.upsert_character(spec)
             return saved.model_dump()
 
+        tracked = self._with_usage(_handler, track_flow_credits=True)
         if wait:
-            return await self.queue.run_and_wait("character", spec.model_dump(), _handler)
-        return await self.queue.submit("character", spec.model_dump(), _handler)
+            return await self.queue.run_and_wait("character", spec.model_dump(), tracked)
+        return await self.queue.submit("character", spec.model_dump(), tracked)
 
     # ---- Atomic Generators ----
 
@@ -169,9 +322,10 @@ class StudioService:
             )
             return {"path": str(produced), "prompt": enriched_prompt, "reference_images": refs}
 
+        tracked = self._with_usage(_handler, track_flow_credits=True)
         if wait:
-            return await self.queue.run_and_wait("image", req.model_dump(), _handler)
-        return await self.queue.submit("image", req.model_dump(), _handler)
+            return await self.queue.run_and_wait("image", req.model_dump(), tracked)
+        return await self.queue.submit("image", req.model_dump(), tracked)
 
     async def submit_video(self, req: VideoGenerateRequest, wait: bool = False) -> JobRecord:
         if not req.prompt.strip():
@@ -203,9 +357,10 @@ class StudioService:
             )
             return {"path": str(produced), "prompt": enriched_prompt}
 
+        tracked = self._with_usage(_handler, track_flow_credits=True)
         if wait:
-            return await self.queue.run_and_wait("video", req.model_dump(), _handler)
-        return await self.queue.submit("video", req.model_dump(), _handler)
+            return await self.queue.run_and_wait("video", req.model_dump(), tracked)
+        return await self.queue.submit("video", req.model_dump(), tracked)
 
     async def submit_music(self, req: MusicGenerateRequest, wait: bool = False) -> JobRecord:
         if not req.prompt.strip():
@@ -229,9 +384,10 @@ class StudioService:
             )
             return {"path": str(produced), "prompt": req.prompt}
 
+        tracked = self._with_usage(_handler, track_flow_credits=False, track_music_credits=True)
         if wait:
-            return await self.queue.run_and_wait("music", req.model_dump(), _handler)
-        return await self.queue.submit("music", req.model_dump(), _handler)
+            return await self.queue.run_and_wait("music", req.model_dump(), tracked)
+        return await self.queue.submit("music", req.model_dump(), tracked)
 
     async def submit_voice(self, req: VoiceGenerateRequest, wait: bool = False) -> JobRecord:
         if not req.text.strip():
@@ -259,9 +415,10 @@ class StudioService:
                 "voice": req.voice,
             }
 
+        tracked = self._with_usage(_handler, track_flow_credits=False)
         if wait:
-            return await self.queue.run_and_wait("voice", req.model_dump(), _handler)
-        return await self.queue.submit("voice", req.model_dump(), _handler)
+            return await self.queue.run_and_wait("voice", req.model_dump(), tracked)
+        return await self.queue.submit("voice", req.model_dump(), tracked)
 
     # ---- Full Pipeline & Assembly ----
 
@@ -286,9 +443,14 @@ class StudioService:
             "only_scenes": req.only_scenes,
             "force": req.force,
         }
+        tracked = self._with_usage(
+            _handler,
+            track_flow_credits=True,
+            track_music_credits=(spec.audio.bgm is not None),
+        )
         if wait:
-            return await self.queue.run_and_wait("pipeline", payload, _handler)
-        return await self.queue.submit("pipeline", payload, _handler)
+            return await self.queue.run_and_wait("pipeline", payload, tracked)
+        return await self.queue.submit("pipeline", payload, tracked)
 
     async def submit_assemble(self, req: AssembleRequest, wait: bool = False) -> JobRecord:
         if not req.video_paths:
@@ -316,8 +478,11 @@ class StudioService:
                 duck_bgm_db=req.duck_bgm_db,
                 subtitle_path=Path(req.subtitle_path) if req.subtitle_path else None,
                 transitions=req.transitions or None,
+                keep_clip_audio=req.keep_clip_audio,
+                clip_volume_db=req.clip_volume_db,
             )
 
+        tracked = self._with_usage(_handler, track_flow_credits=False)
         if wait:
-            return await self.queue.run_and_wait("assemble", req.model_dump(), _handler)
-        return await self.queue.submit("assemble", req.model_dump(), _handler)
+            return await self.queue.run_and_wait("assemble", req.model_dump(), tracked)
+        return await self.queue.submit("assemble", req.model_dump(), tracked)

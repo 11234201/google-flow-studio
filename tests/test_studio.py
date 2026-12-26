@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from google_flow_studio.adapters.base import SessionVerificationRequiredError
+from google_flow_studio.adapters.music_adapter import parse_flow_music_settings_text
 from google_flow_studio.api.server import create_app
 from google_flow_studio.config import StudioConfig
 from google_flow_studio.core.assembler import (
@@ -33,6 +34,8 @@ from google_flow_studio.models import (
     BgmSpec,
     CharacterSpec,
     JobStatus,
+    MusicGenerateRequest,
+    PipelineRunRequest,
     ProjectMeta,
     SceneSpec,
     StoryboardSpec,
@@ -99,9 +102,13 @@ class MockFlowAdapter:
     def __init__(self, ffmpeg_exe: str) -> None:
         self.ffmpeg_exe = ffmpeg_exe
         self.calls: list[str] = []
+        self.credits_balance: int = 1000
 
     async def health(self) -> dict[str, Any]:
         return {"provider": "mock_flow", "installed": True, "authenticated": True}
+
+    async def get_credits(self) -> dict[str, Any]:
+        return {"credits": self.credits_balance, "profile": "mock_profile", "account": "mock@example.com"}
 
     async def create_character(
         self,
@@ -139,6 +146,7 @@ class MockFlowAdapter:
         duration_sec: float = 2.0,
     ) -> Path:
         self.calls.append(f"video:{output_path.stem}")
+        self.credits_balance -= 5
         color = "navy" if "01" in output_path.stem else "darkred"
         return _write_real_mp4(self.ffmpeg_exe, output_path, color=color, duration_sec=2.0)
 
@@ -146,9 +154,18 @@ class MockFlowAdapter:
 class MockMusicAdapter:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.credits_balance: int = 30560
 
     async def health(self) -> dict[str, Any]:
         return {"provider": "mock_music", "cdp_connected": True}
+
+    async def get_credits(self) -> dict[str, Any]:
+        return {
+            "provider": "mock_music",
+            "credits": self.credits_balance,
+            "account": "mock@example.com",
+            "recent_usage": [],
+        }
 
     async def generate_music(
         self,
@@ -159,6 +176,7 @@ class MockMusicAdapter:
         duration_sec: int = 30,
     ) -> Path:
         self.calls.append("bgm")
+        self.credits_balance -= 5
         # FFmpeg accepts WAV content regardless of extension or we save as .wav/.mp3
         return _write_tone_wav(output_path, duration_sec=4.0, freq_hz=220)
 
@@ -633,5 +651,155 @@ async def test_pipeline_duplicate_ids_and_cleanup_flags(
     assert not (out_dir / "manifest.json").exists()
     assert not (out_dir / "images").exists()
     assert not (out_dir / "videos").exists()
+
+
+async def test_ffmpeg_keep_clip_audio_with_acrossfade(tmp_path: Path) -> None:
+    cfg = StudioConfig(repo_root=tmp_path)
+    assert cfg.ffmpeg_executable is not None
+    assembler = FFmpegAssembler(cfg)
+
+    def _make_av_mp4(path: Path, color: str, freq: int, dur: float) -> Path:
+        cmd = [
+            cfg.ffmpeg_executable,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c={color}:s=320x180:r=24:d={dur}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency={freq}:sample_rate=48000:duration={dur}",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        return path
+
+    c1 = _make_av_mp4(tmp_path / "av1.mp4", "navy", 330, 3.0)
+    c2 = _make_av_mp4(tmp_path / "av2.mp4", "darkred", 440, 3.0)
+    c3_silent = _write_real_mp4(cfg.ffmpeg_executable, tmp_path / "silent3.mp4", color="darkgreen", duration_sec=2.0)
+    out_mp4 = tmp_path / "asmr_merged.mp4"
+    info = await assembler.assemble(
+        video_paths=[c1, c2, c3_silent],
+        output_path=out_mp4,
+        transitions=["crossfade:0.5", None, "fade_black:0.5"],
+        resolution=(320, 180),
+        fps=24,
+        keep_clip_audio=True,
+    )
+    assert out_mp4.is_file()
+    assert info["has_clip_audio"] is True
+    assert info["duration_sec"] == pytest.approx(7.5, abs=0.2)
+    _, has_audio = await assembler.probe_media(out_mp4)
+    assert has_audio is True
+
+
+async def test_automatic_job_credit_and_usage_reporting(
+    studio_env: tuple[StudioService, MockFlowAdapter, MockMusicAdapter, MockVoiceAdapter],
+) -> None:
+    service, flow, _, _ = studio_env
+    spec = StoryboardSpec(
+        project=ProjectMeta(id="usage-demo", aspect_ratio="16:9", resolution="720p"),
+        scenes=[
+            SceneSpec(id="s1", image_prompt="glass berry", video_prompt="slice", duration_sec=2.0),
+            SceneSpec(id="s2", image_prompt="honeycomb", video_prompt="press", duration_sec=2.0),
+        ],
+    )
+    job1 = await service.submit_pipeline(PipelineRunRequest(storyboard=spec), wait=True)
+    assert job1.status == JobStatus.COMPLETED
+    assert job1.usage is not None
+    assert job1.usage.credits_before == 1000
+    assert job1.usage.credits_after == 990
+    assert job1.usage.credits_used == 10
+    assert job1.usage.generated_count == 4
+    assert job1.usage.cache_hit_count == 0
+    assert job1.result is not None and job1.result["usage"]["credits_used"] == 10
+
+    # Cached rerun spends 0 credits
+    job2 = await service.submit_pipeline(PipelineRunRequest(storyboard=spec), wait=True)
+    assert job2.usage is not None
+    assert job2.usage.credits_before == 990
+    assert job2.usage.credits_after == 990
+    assert job2.usage.credits_used == 0
+    assert job2.usage.generated_count == 0
+    assert job2.usage.cache_hit_count == 4
+
+
+def test_parse_flow_music_settings_text_zh_and_en() -> None:
+    zh_sample = (
+        "账号\nTestUser01\nuser@example.com\n"
+        "用量\nDate\tDetails\tCredits change\n"
+        "Dec 26, 2026\tChat\t-15\n"
+        "Dec 26, 2026\tDaily Free Credits\t30\n"
+        "积分\n30545 可用\n"
+    )
+    parsed_zh = parse_flow_music_settings_text(zh_sample)
+    assert parsed_zh["credits"] == 30545
+    assert parsed_zh["account"] == "user@example.com"
+    assert len(parsed_zh["recent_usage"]) == 2
+    assert parsed_zh["recent_usage"][0] == {
+        "date": "Dec 26, 2026",
+        "details": "Chat",
+        "credits_change": -15,
+    }
+
+    en_sample = "Account\nuser@example.com\nCredits\n12,340 available\n"
+    parsed_en = parse_flow_music_settings_text(en_sample)
+    assert parsed_en["credits"] == 12340
+    assert parsed_en["account"] == "user@example.com"
+
+
+async def test_music_and_dual_pool_credit_reporting(
+    studio_env: tuple[StudioService, MockFlowAdapter, MockMusicAdapter, MockVoiceAdapter],
+) -> None:
+    service, _, _, _ = studio_env
+    credits = await service.get_credits()
+    assert credits["status"] == "ok"
+    assert credits["credits"] == 1000
+    assert credits["music"]["status"] == "ok"
+    assert credits["music"]["credits"] == 30560
+
+    # Atomic music job tracks Flow Music credits without touching Flow credits
+    m_job = await service.submit_music(
+        MusicGenerateRequest(prompt="gentle piano lullaby", duration_sec=60),
+        wait=True,
+    )
+    assert m_job.status == JobStatus.COMPLETED
+    assert m_job.usage is not None
+    assert m_job.usage.credits_used == 0
+    assert m_job.usage.music_credits_before == 30560
+    assert m_job.usage.music_credits_after == 30555
+    assert m_job.usage.music_credits_used == 5
+
+    # Storyboard with BGM tracks both Flow and Flow Music credits, and caches on rerun
+    spec = StoryboardSpec(
+        project=ProjectMeta(id="dual-pool-demo", aspect_ratio="16:9", resolution="720p"),
+        audio=AudioSpec(bgm=BgmSpec(prompt="soft strings", duration_sec=6)),
+        scenes=[SceneSpec(id="s1", image_prompt="moon", video_prompt="drift", duration_sec=2.0)],
+    )
+    p1 = await service.submit_pipeline(PipelineRunRequest(storyboard=spec), wait=True)
+    assert p1.usage is not None
+    assert p1.usage.credits_used == 5
+    assert p1.usage.music_credits_before == 30555
+    assert p1.usage.music_credits_after == 30550
+    assert p1.usage.music_credits_used == 5
+
+    p2 = await service.submit_pipeline(PipelineRunRequest(storyboard=spec), wait=True)
+    assert p2.usage is not None
+    assert p2.usage.credits_used == 0
+    assert p2.usage.music_credits_used == 0
+    assert p2.usage.music_credits_after == 30550
+
+
 
 

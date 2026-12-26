@@ -42,6 +42,11 @@ def create_mcp_server(service: StudioService | None = None) -> MCPServer:
         return _dump(await studio.health())
 
     @mcp.tool()
+    async def gfs_credits() -> str:
+        """Check current Google Flow and Flow Music credit balances (spends 0 credits)."""
+        return _dump(await studio.get_credits())
+
+    @mcp.tool()
     async def gfs_open_chrome_login() -> str:
         """Open visible Chrome with the isolated E-drive profile to sign into Flow & Flow Music."""
         return _dump(studio.open_chrome_for_login())
@@ -218,8 +223,10 @@ def create_mcp_server(service: StudioService | None = None) -> MCPServer:
         duck_bgm_db: float = -20.0,
         subtitle_path: str | None = None,
         transitions: list[str | None] | None = None,
+        keep_clip_audio: bool = False,
+        clip_volume_db: float = 0.0,
     ) -> str:
-        """Assemble existing video clips, optional BGM (with ducking), voiceovers, transitions, and SRT subtitles into one MP4."""
+        """Assemble existing video clips, optional native clip audio, BGM (with ducking), voiceovers, transitions, and SRT subtitles into one MP4."""
         try:
             req = AssembleRequest(
                 video_paths=video_paths,
@@ -230,6 +237,8 @@ def create_mcp_server(service: StudioService | None = None) -> MCPServer:
                 duck_bgm_db=duck_bgm_db,
                 subtitle_path=subtitle_path,
                 transitions=transitions or [],
+                keep_clip_audio=keep_clip_audio,
+                clip_volume_db=clip_volume_db,
             )
             job = await studio.submit_assemble(req, wait=True)
             return _dump(job.model_dump())
